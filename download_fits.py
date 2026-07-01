@@ -4,6 +4,7 @@ import numpy as np
 import requests
 import os
 import argparse
+import glob
 
 URL = "ftp.rao.istp.ac.ru"
 
@@ -153,15 +154,22 @@ def process_srh(date, time_start, time_end):
             t_indices = np.where(time_mask)[0]
             num_filtered = len(t_indices)
 
-            amp_c_lcp = data['amp_c_lcp'].reshape(num_freqs, num_times, num_antennas).astype(float)[:, t_indices, :]
-            amp_c_rcp = data['amp_c_rcp'].reshape(num_freqs, num_times, num_antennas).astype(float)[:, t_indices, :]
+            try:
+                amp_lcp_raw = data['amp_c_lcp'].reshape(num_freqs, num_times, num_antennas).astype(float)[:, t_indices, :]
+                amp_rcp_raw = data['amp_c_rcp'].reshape(num_freqs, num_times, num_antennas).astype(float)[:, t_indices, :]
+                amp_col_name = 'amp_c'
+            except (KeyError, ValueError):
+                amp_lcp_raw = data['amp_lcp'].reshape(num_freqs, num_times, num_antennas).astype(float)[:, t_indices, :]
+                amp_rcp_raw = data['amp_rcp'].reshape(num_freqs, num_times, num_antennas).astype(float)[:, t_indices, :]
+                amp_col_name = 'amp'
+
             vis_lcp = data['vis_lcp'].reshape(num_freqs, num_times, num_pairs)[:, t_indices, :]
             vis_rcp = data['vis_rcp'].reshape(num_freqs, num_times, num_pairs)[:, t_indices, :]
             time = time[:, t_indices]
 
             # ρ = |V_ij| / sqrt(A_i * A_j), averaged over pairs
-            denom_lcp = np.sqrt(amp_c_lcp[:, :, pos_a] * amp_c_lcp[:, :, pos_b])
-            denom_rcp = np.sqrt(amp_c_rcp[:, :, pos_a] * amp_c_rcp[:, :, pos_b])
+            denom_lcp = np.sqrt(amp_lcp_raw[:, :, pos_a] * amp_lcp_raw[:, :, pos_b])
+            denom_rcp = np.sqrt(amp_rcp_raw[:, :, pos_a] * amp_rcp_raw[:, :, pos_b])
 
             with np.errstate(divide='ignore', invalid='ignore'):
                 corr_lcp = np.where(denom_lcp > 0, np.abs(vis_lcp) / denom_lcp, np.nan)
@@ -169,14 +177,19 @@ def process_srh(date, time_start, time_end):
 
             corr = np.nanmean((corr_lcp + corr_rcp) / 2, axis=2)
 
+            mean_amp_lcp = np.nanmean(amp_lcp_raw, axis=2)
+            mean_amp_rcp = np.nanmean(amp_rcp_raw, axis=2)
+
             os.makedirs(dat_dir, exist_ok=True)
             with open(f'{dat_dir}/{basename}.csv', 'w') as f:
                 for freq_idx in range(num_freqs):
                     f.write(f'# frequency = {frequencies[freq_idx]}\n')
-                    f.write('# time corr\n')
+                    f.write(f'# time corr {amp_col_name}_lcp {amp_col_name}_rcp\n')
                     for t_idx in range(num_filtered):
                         f.write(f'{time[freq_idx][t_idx]} '
-                                f'{corr[freq_idx][t_idx]}\n')
+                                f'{corr[freq_idx][t_idx]} '
+                                f'{mean_amp_lcp[freq_idx][t_idx]} '
+                                f'{mean_amp_rcp[freq_idx][t_idx]}\n')
                     if freq_idx < num_freqs - 1:
                         f.write('\n\n')
         print(f'SRH: {basename}.csv записан ({num_filtered}/{num_times} отсчётов)')
@@ -461,10 +474,6 @@ def parse_time_to_seconds(time_str):
 
 
 def transpose_csv(input_path, output_path):
-    """Transpose CSV from time-blocks to frequency-blocks for gnuplot line plots.
-
-    Prints to stdout: nfreq freq1 freq2 ...
-    """
     lines = []
     with open(input_path) as f:
         for line in f:
@@ -493,11 +502,6 @@ def transpose_csv(input_path, output_path):
 
 def process_riometer(riometer_file, burst_file, output_path,
                      freq_min_mhz=155, freq_max_mhz=163):
-    """Find riometer frequency most correlated with burst Power rel. up.
-
-    Prints to stdout: freq_mhz corr_value
-    If no data found, prints: 0
-    """
     import subprocess
 
     burst_times = []
@@ -592,22 +596,196 @@ def process_riometer(riometer_file, burst_file, output_path,
     print(f'{best_freq / 1e6:.2f} {best_corr:.4f}')
 
 
+def extract_sp_lines(dat_dir, output_path, target_freqs_mhz, time_start=None, time_end=None):
+    csv_files = sorted(glob.glob(os.path.join(dat_dir, 'spectro503000M_*.csv')))
+    if not csv_files:
+        print('0')
+        return
+
+    freq_grid = []
+    with open(csv_files[0]) as fh:
+        first_t = None
+        for line in fh:
+            if line.startswith('#') or not line.strip():
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            t = float(parts[0])
+            if first_t is None:
+                first_t = t
+            elif t != first_t:
+                break
+            freq_grid.append(float(parts[1]))
+
+    if not freq_grid:
+        print('0')
+        return
+
+    freq_arr = np.array(freq_grid)
+    target_hz = np.array(target_freqs_mhz) * 1e6
+    selected_hz = np.array([freq_arr[np.argmin(np.abs(freq_arr - t))] for t in target_hz])
+
+    freq_data = {hz: [] for hz in selected_hz}
+
+    for csv_file in csv_files:
+        data = np.genfromtxt(csv_file, comments='#', invalid_raise=False)
+        if data.ndim != 2 or data.shape[1] < 3:
+            continue
+        for hz in selected_hz:
+            mask = np.abs(data[:, 1] - hz) < 1e5  # 100 kHz tolerance
+            rows = data[mask]
+            if time_start is not None:
+                rows = rows[rows[:, 0] >= time_start]
+            if time_end is not None:
+                rows = rows[rows[:, 0] <= time_end]
+            for row in rows:
+                freq_data[hz].append((row[0], row[2]))
+
+    n = len(selected_hz)
+    selected_mhz = selected_hz / 1e6
+
+    with open(output_path, 'w') as out:
+        for i, hz in enumerate(selected_hz):
+            data_sorted = sorted(freq_data[hz])
+            out.write(f'# frequency = {hz / 1e6:.3f} MHz\n')
+            for t, v in data_sorted:
+                out.write(f'{t} {hz / 1e6:.3f} {v}\n')
+            if i < n - 1:
+                out.write('\n\n')
+
+    print(str(n) + ' ' + ' '.join(f'{f:.3f}' for f in selected_mhz))
+
+
+def merge_srh_csv(dat_dir, output_dir, time_start=None, time_end=None):
+    csv_files = sorted(glob.glob(os.path.join(dat_dir, 'srh_0306_*.csv')))
+    if not csv_files:
+        print(f'merge-srh: нет CSV файлов в {dat_dir}')
+        return
+
+    filtered = filter_files_by_time(csv_files, time_start, time_end)
+    if not filtered:
+        print('merge-srh: нет файлов в указанном временном диапазоне')
+        return
+
+    def extract_time_str(path):
+        base = os.path.basename(path).split('.')[0]
+        return base.split('T')[-1] if 'T' in base else base.split('_')[-1]
+
+    first_time = extract_time_str(filtered[0])
+    last_time = extract_time_str(filtered[-1])
+
+    freq_data = {}  # freq -> list of row strings
+
+    for csv_file in filtered:
+        current_freq = None
+        with open(csv_file) as fh:
+            for line in fh:
+                line = line.rstrip()
+                if line.startswith('# frequency'):
+                    current_freq = float(line.split('=')[1].strip())
+                    if current_freq not in freq_data:
+                        freq_data[current_freq] = []
+                elif line.startswith('#') or not line.strip():
+                    continue
+                else:
+                    parts = line.split()
+                    if len(parts) < 2 or current_freq is None:
+                        continue
+                    t = float(parts[0])
+                    if time_start is not None and t < time_start:
+                        continue
+                    if time_end is not None and t > time_end:
+                        continue
+                    extra = (' ' + ' '.join(parts[2:])) if len(parts) > 2 else ''
+                    freq_data[current_freq].append(f'{parts[0]} {current_freq} {parts[1]}{extra}')
+
+    if not freq_data:
+        print('merge-srh: нет данных в указанном диапазоне')
+        return
+
+    os.makedirs(output_dir, exist_ok=True)
+    out_path = os.path.join(output_dir, f'srh_combined_{first_time}_{last_time}.dat')
+
+    freqs = sorted(freq_data.keys())
+    with open(out_path, 'w') as out:
+        for fi, freq in enumerate(freqs):
+            for row in freq_data[freq]:
+                out.write(row + '\n')
+            if fi < len(freqs) - 1:
+                out.write('\n\n')
+
+    print(out_path)
+
+
+def batch_srh_from_file(date_file, output_dir, margin_sec=120):
+    def sec_to_hhmmss(s):
+        s = max(0, min(86399, s))
+        return f'{s // 3600:02d}{(s % 3600) // 60:02d}{s % 60:02d}'
+
+    with open(date_file) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            d, m, y = parts[0].split('.')
+            date = f'20{y}{m}{d}'
+            for time_str in parts[1:]:
+                h, mi = time_str.split(':')
+                center = int(h) * 3600 + int(mi) * 60
+                t_start = center - margin_sec
+                t_end = center + margin_sec
+                ts_str = sec_to_hhmmss(t_start)
+                te_str = sec_to_hhmmss(t_end)
+                print(f'\n=== {date} {time_str} [{ts_str}–{te_str}] ===')
+                process_srh(date, t_start, t_end)
+                dat_dir = f'fits_data/{date}/SRH/dat'
+                date_out = os.path.join(output_dir, date)
+                merge_srh_csv(dat_dir, date_out, t_start, t_end)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Скачивание и обработка FITS данных SRH/SP')
     parser.add_argument('--source', choices=['sp', 'srh', 'sp2_24', 'sp3_24', 'sp4_8', 'all'], default='all')
     parser.add_argument('--date')
     parser.add_argument('--time-start')
     parser.add_argument('--time-end')
-    parser.add_argument('--transpose', nargs=2, metavar=('INPUT', 'OUTPUT'),
-                        help='Transpose CSV from time-blocks to frequency-blocks')
-    parser.add_argument('--riometer', nargs=3, metavar=('RIO_FILE', 'BURST_FILE', 'OUTPUT'),
-                        help='Extract riometer frequency most correlated with burst')
+    parser.add_argument('--transpose', nargs=2, metavar=('INPUT', 'OUTPUT'))
+    parser.add_argument('--riometer', nargs=3, metavar=('RIO_FILE', 'BURST_FILE', 'OUTPUT'))
     parser.add_argument('--freq-range', nargs=2, type=float, default=[155, 163],
                         metavar=('MIN_MHZ', 'MAX_MHZ'))
+    parser.add_argument('--sp-lines', nargs=2, metavar=('DAT_DIR', 'OUTPUT'))
+    parser.add_argument('--sp-freqs', type=str, default='90,110,130,150,170,190')
+    parser.add_argument('--merge-srh', nargs=2, metavar=('DAT_DIR', 'OUTPUT_DIR'),
+                        help='Объединить SRH CSV файлы из DAT_DIR в один .dat файл в OUTPUT_DIR')
+    parser.add_argument('--batch-srh', nargs=2, metavar=('DATE_FILE', 'OUTPUT_DIR'),
+                        help='Скачать и объединить SRH данные по файлу с датами и временами')
+    parser.add_argument('--margin', type=int, default=120,
+                        help='Отступ в секундах от указанного времени (по умолчанию 120 = ±2 мин)')
     args = parser.parse_args()
 
     if args.transpose:
         transpose_csv(args.transpose[0], args.transpose[1])
+        raise SystemExit(0)
+
+    if args.sp_lines:
+        time_start = parse_time_to_seconds(args.time_start) if args.time_start else None
+        time_end = parse_time_to_seconds(args.time_end) if args.time_end else None
+        target_freqs = [float(f) for f in args.sp_freqs.split(',')]
+        extract_sp_lines(args.sp_lines[0], args.sp_lines[1], target_freqs, time_start, time_end)
+        raise SystemExit(0)
+
+    if args.merge_srh:
+        time_start = parse_time_to_seconds(args.time_start) if args.time_start else None
+        time_end = parse_time_to_seconds(args.time_end) if args.time_end else None
+        merge_srh_csv(args.merge_srh[0], args.merge_srh[1], time_start, time_end)
+        raise SystemExit(0)
+
+    if args.batch_srh:
+        batch_srh_from_file(args.batch_srh[0], args.batch_srh[1], args.margin)
         raise SystemExit(0)
 
     if args.riometer:

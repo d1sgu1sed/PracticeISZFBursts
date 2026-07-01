@@ -4,7 +4,8 @@ NF == 0 { next }
 {
     n[freq]++
     i = n[freq]
-    data[freq, i] = $1 " " freq " " $2
+    extra = (NF >= 4) ? " " $3 " " $4 : ""
+    data[freq, i] = $1 " " freq " " $2 extra
     if (!(freq in seen)) {
         seen[freq] = 1
         nfreq++
